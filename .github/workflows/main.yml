@@ -1,0 +1,90 @@
+name: Build VoiceSplit APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SHERPA_VERSION: "2.0.4"
+      KEYSTORE_PASSWORD: voicesplit-key
+      KEY_PASSWORD: voicesplit-key
+      KEY_ALIAS: voicesplit
+    steps:
+      - name: Get the repo
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Unzip the project
+        run: |
+          ZIP=$(ls -t *.zip | head -n 1)
+          echo "Using $ZIP"
+          rm -rf build-src && mkdir build-src
+          unzip -q -o "$ZIP" -d build-src
+          SETTINGS=$(find build-src -name settings.gradle.kts | head -n 1)
+          PROJ=$(dirname "$SETTINGS")
+          echo "PROJ=$GITHUB_WORKSPACE/$PROJ" >> "$GITHUB_ENV"
+
+      - name: Download offline speaker models and native libraries
+        run: |
+          cd "$PROJ/app/src/main"
+          mkdir -p assets jniLibs
+          curl -fL --retry 3 -o /tmp/libs.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VERSION}/sherpa-onnx-v${SHERPA_VERSION}-android.tar.bz2"
+          tar xjf /tmp/libs.tar.bz2 -C /tmp
+          cp -r /tmp/jniLibs/arm64-v8a /tmp/jniLibs/armeabi-v7a jniLibs/
+          find jniLibs -type f ! -name 'libsherpa-onnx-jni.so' ! -name 'libonnxruntime.so' -delete
+          curl -fL --retry 3 -o /tmp/seg.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+          tar xjf /tmp/seg.tar.bz2 -C /tmp
+          cp /tmp/sherpa-onnx-pyannote-segmentation-3-0/model.onnx assets/segmentation.onnx
+          curl -fL --retry 3 -o assets/embedding.onnx \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+          ls -lh jniLibs/* assets
+
+      - name: Create permanent signing key (first build only)
+        run: |
+          if [ ! -f signing/release.keystore ]; then
+            mkdir -p signing
+            keytool -genkeypair -v -keystore signing/release.keystore \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=VoiceSplit, O=Steven Senjaya, C=ID"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add signing/release.keystore
+            git commit -m "Add permanent signing key"
+            git push
+          fi
+          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/signing/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build signed APK
+        run: |
+          cd "$PROJ"
+          gradle assembleRelease --no-daemon --stacktrace
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/out/VoiceSplit.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceSplit-APK
+          path: out/VoiceSplit.apk
